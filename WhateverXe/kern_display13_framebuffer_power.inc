@@ -87,6 +87,10 @@ uint32_t XE::wrapDisplay13SetPowerState(IOService *fb,uint32_t state) {
                                     wexDualDSITryReleaseWellsAfterFBOFF(fb);
                                 }
                                 wexDualDSIPublishDiag();
+                            } else if(enteringSystemSleep && wexD13SleepWells && wexDualSleep.dsiQuiesced && !wexDualSleep.wellsReleased) {
+                                *reinterpret_cast<uint32_t *>(reinterpret_cast<uint8_t *>(fb)+0x4284)=0;
+                                wexDualDSITryReleaseWellsAfterFBOFF(fb);
+                                wexDualDSIPublishDiag();
                             }
                             sendMap->release();
                         }
@@ -259,6 +263,9 @@ uint32_t XE::wrapDisplay13SetPowerState(IOService *fb,uint32_t state) {
 #ifdef KERNEL
         if(state==0 && status==kIOReturnSuccess) {
             wexDualDSITryReleaseWellsAfterFBOFF(fb);
+        } else if(nativePowerOn) {
+            display13AudioEnsureValidForFB(fb);
+            display13AudioScheduleHDANotifyForFB(fb,2500);
         }
 #endif
         return status;

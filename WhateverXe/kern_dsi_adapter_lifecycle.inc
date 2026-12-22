@@ -132,6 +132,7 @@ static void dsiPruneUnusedPowerWells() {
     wexDualDSIPublishDiag();
     IORegistryEntry::getRegistryRoot()->setProperty("WEXDSIPowerWellPrune",receipt,sizeof(receipt));
     display13AudioArmNotifier();
+    wexDualDSIArmEarlyWakeNotifier();
     __atomic_store_n(&wexDSIPW2PruneDone,2U,__ATOMIC_RELEASE);
 }
 #endif
@@ -313,7 +314,7 @@ void XE::publishDSIBacklight() {
     IOLockUnlock(c.lock);
     IORegistryEntry::getRegistryRoot()->setProperty("WEXDSIBacklight",receipt,sizeof(receipt));
 #ifdef KERNEL
-    IORegistryEntry::getRegistryRoot()->setProperty("WEXDRRBuild","Stage2-v3-AB2r43-S0ixP1-20261222");
+    IORegistryEntry::getRegistryRoot()->setProperty("WEXDRRBuild","Stage2-v3-AB2r45-S0ixP1-20261222");
 #endif
 }
 

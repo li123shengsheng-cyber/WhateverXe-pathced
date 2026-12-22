@@ -79,6 +79,9 @@ struct WEXDualDSIColdSleep {
 	uint32_t pendingUnblank {};
 	uint32_t unblankGen {};
 	uint32_t unblankFlipStart {};
+	// Priority sleep/wake notifier to exit DC9 and restore PW2/AUD_PIN_BUF/AUD_FREQ BEFORE HDEF wakes
+	IONotifier *earlyWakeNotifier {};
+	uint32_t earlyWakeRestores {};
 };
 
 static WEXDualDSIColdSleep wexDualSleep {};
@@ -107,7 +110,7 @@ static bool wexMmioWait(volatile uint8_t *base, uint32_t reg, uint32_t mask, uin
 }
 
 static void wexDualDSIPublishDiag() {
-	uint32_t d[24] {};
+	uint32_t d[25] {};
 	d[0] = 1U; // schema version
 	d[1] = wexD13SleepWells ? 1U : 0U;
 	d[2] = wexDualSleep.bootCaptured ? 1U : 0U;
@@ -132,6 +135,7 @@ static void wexDualDSIPublishDiag() {
 	d[21] = wexDualSleep.cdclkStopStatus;
 	d[22] = wexDualSleep.cdclkSetStatus;
 	d[23] = wexDualSleep.irqRestoreStatus;
+	d[24] = wexDualSleep.earlyWakeRestores;
 	IORegistryEntry::getRegistryRoot()->setProperty("WEXD13SleepWellsDiag", d, sizeof(d));
 }
 
@@ -685,6 +689,7 @@ static void wexDualDSIReleaseWellsForSleep(Display13FBPowerContext &c) {
 	wexDualSleep.lastSleepStage = 14;
 	wexDualSleep.wellsReleased = 1U;
 	wexDualSleep.dsiNeedRebuild = 1U;
+	wexDualSleep.wakeEpochBumped = 0U;
 	// Pipe A (bit 0) DDB/WM is restored directly by our W16/W17 before scanout resumes;
 	// only mark external peer pipes (Pipe B/C: bits 1..2) as restorePending so
 	// Display13DBUF::restoreAllocation() never hits Status::Conflict (c.dbuf.faulted=true) on live Pipe A!
@@ -726,6 +731,7 @@ static bool wexDualDSIRestoreWellsLocked(Display13FBPowerContext &c) {
 	if(!wexDualSleep.wellsReleased) return true;
 	if(!c.map || !c.map->getVirtualAddress() || c.map->getLength() != 0x1000000) return false;
 	auto base = reinterpret_cast<volatile uint8_t *>(c.map->getVirtualAddress());
+	if(wexMmioRd(base, 0x42000U) == UINT32_MAX) return false;
 	wexDualSleep.lastWakeStage = 1;
 	wexDualSleep.lastError = 0;
 
@@ -923,6 +929,46 @@ static bool wexDualDSIRestoreWellsLocked(Display13FBPowerContext &c) {
 	wexDualSleep.wellsReleased = 0U;
 	wexDualSleep.lastWakeStage = 6;
 	return true;
+}
+
+// Priority sleep/wake callback: fires on kIOMessageSystemCapabilityChange (0 -> non-zero,
+// covering BOTH DarkWake 0->9 and Full Wake 0->0xF) and kIOMessageSystemWillPowerOn, AFTER
+// IOPCIFamily has restored IGPU to PCI D0 and BEFORE HDEF::setDevicePowerState(0->2) wakes
+// AppleHDAController. Exits DC9 and restores PW1/PW2/CDCLK/AUDIO_PIN_BUF_CTL/AUD_FREQ_CNTRL/
+// CodecWake (~5 ms, leaving OLED off) so the iDisp codec (addr=2) responds immediately to
+// CORB verbs without 1.0 s timeouts tearing down AppleHDAHDMI_DPDriver.
+static IOReturn wexDualDSISleepWakeHandler(void *, void *, UInt32 messageType,
+                                           IOService *, void *messageArgument, vm_size_t) {
+	if(!wexD13SleepWells || !wexDualSleep.wellsReleased) return kIOReturnSuccess;
+	bool wakingFromSleep = false;
+	if(messageType == kIOMessageSystemCapabilityChange && messageArgument) {
+		const auto *p = reinterpret_cast<const IOPMSystemCapabilityChangeParameters *>(messageArgument);
+		if((p->changeFlags & kIOPMSystemCapabilityWillChange) &&
+		   p->fromCapabilities == 0U && p->toCapabilities != 0U) {
+			wakingFromSleep = true;
+		}
+	} else if(messageType == kIOMessageSystemWillPowerOn) {
+		wakingFromSleep = true;
+	}
+	if(wakingFromSleep) {
+		auto &c = display13FBPower;
+		if(c.lock) {
+			bool restored = false;
+			IOLockLock(c.lock);
+			if(wexDualSleep.wellsReleased && wexDualDSIRestoreWellsLocked(c)) {
+				++wexDualSleep.earlyWakeRestores;
+				restored = true;
+			}
+			IOLockUnlock(c.lock);
+			if(restored) wexDualDSIPublishDiag();
+		}
+	}
+	return kIOReturnSuccess;
+}
+
+static void wexDualDSIArmEarlyWakeNotifier() {
+	if(!wexD13SleepWells || wexDualSleep.earlyWakeNotifier) return;
+	wexDualSleep.earlyWakeNotifier = registerPrioritySleepWakeInterest(wexDualDSISleepWakeHandler, nullptr, nullptr);
 }
 
 // Send MIPI 0x0A (128-byte VESA DSC PPS reconstructed from boot-captured DSC0 registers)

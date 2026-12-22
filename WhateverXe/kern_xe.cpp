@@ -1,6 +1,7 @@
 #include "kern_display13_color.hpp"
 #include <mach/clock.h>
 #include <IOKit/IOMessage.h>
+#include <IOKit/pwr_mgt/RootDomain.h>
 #include <IOKit/IOTimerEventSource.h>
 #include <IOKit/IOWorkLoop.h>
 #include <IOKit/graphics/IOGraphicsTypes.h>
@@ -5666,7 +5667,8 @@ static void display13AudioHDANotifyCallback(thread_call_param_t,thread_call_para
     uint32_t targetCodecInfo=0;
     mach_vm_address_t notifyFn=0;
     IOLockLock(c.lock);
-    if(c.engineEnabled && !c.bridge.state.suspended && c.map &&
+    if(c.engineEnabled && !c.bridge.state.suspended &&
+       !__atomic_load_n(&wexDSIDCSBlanked,__ATOMIC_ACQUIRE) && c.map &&
        c.map->getVirtualAddress() && c.map->getLength()==0x1000000) {
         auto &rt=display13AudioRuntime;
         notifyFn=rt.deliverNotifyFn;
@@ -5675,6 +5677,7 @@ static void display13AudioHDANotifyCallback(thread_call_param_t,thread_call_para
             if(!rt.pipe[p].active || !rt.pipe[p].fb)continue;
             if(!rt.hdaNotifyGen[p] || rt.pipe[p].gen!=rt.hdaNotifyGen[p])continue;
             if(c.pipe[p].memoryFramebuffer!=rt.pipe[p].fb || c.pipe[p].destroyingPath)continue;
+            if(Display13FBMemory::field<uint32_t>(rt.pipe[p].fb,0x4284)!=2U)continue;
             rt.hdaNotifyGen[p]=0;
             if(rt.lastELD.length>=20) {
                 Display13Audio::ProgramResult prog {};
@@ -5766,6 +5769,32 @@ static void display13AudioArmNotifier() {
 }
 #endif
 
+#ifdef KERNEL
+static void display13AudioScheduleHDANotifyForFB(IOService *fb,uint32_t delayMs) {
+    if(!fb)return;
+    const uint32_t fbIndex=Display13FBMemory::field<uint32_t>(fb,0x1DC);
+    if(fbIndex<1 || fbIndex>=4)return;
+    auto &c=display13FBPower;
+    if(!c.lock)return;
+    IOLockLock(c.lock);
+    auto &rt=display13AudioRuntime;
+    if(!rt.hdaNotifyCall)rt.hdaNotifyCall=thread_call_allocate(display13AudioHDANotifyCallback,nullptr);
+    bool armed=false;
+    for(unsigned p=1;p<3;++p) {
+        if(!rt.pipe[p].active || rt.pipe[p].fbIndex!=fbIndex || rt.pipe[p].fb!=fb)continue;
+        if(c.pipe[p].memoryFramebuffer!=fb || c.pipe[p].destroyingPath)continue;
+        rt.hdaNotifyGen[p]=rt.pipe[p].gen;
+        armed=true;
+    }
+    if(armed && rt.hdaNotifyCall && rt.deliverNotifyFn) {
+        uint64_t deadline=0;
+        clock_interval_to_deadline(delayMs,kMillisecondScale,&deadline);
+        thread_call_enter_delayed(rt.hdaNotifyCall,deadline);
+    }
+    IOLockUnlock(c.lock);
+}
+#endif
+
 static void display13AudioEnsureValidForFB(IOService *fb) {
     if(!fb)return;
     const uint32_t fbIndex=Display13FBMemory::field<uint32_t>(fb,0x1DC);
@@ -5849,6 +5878,20 @@ static void display13AudioEnableForPipe(IOService *fb,unsigned ddi,unsigned pipe
             uint64_t deadline=0;
             clock_interval_to_deadline(1500,kMillisecondScale,&deadline);
             thread_call_enter_delayed(rt.verifyCall,deadline);
+        }
+        // After sleep/wake or hotplug modeset churn (disableCount > 0), WindowServer's
+        // post-wake mirror/mode reconfiguration can transiently tear down AppleHDAEngineOutputDP
+        // or leave the iDisp Pin OutEn cleared (pctl=0x00). Schedule a coalesced balanced (1, 2)
+        // notification 2.5 s after the last modeset settles so AppleHDAHDMI_DPDriver cleanly
+        // re-creates/unmutes the DP audio engine once ELD is live.
+        if(rt.disableCount>0 && rt.deliverNotifyFn) {
+            if(!rt.hdaNotifyCall)rt.hdaNotifyCall=thread_call_allocate(display13AudioHDANotifyCallback,nullptr);
+            if(rt.hdaNotifyCall) {
+                rt.hdaNotifyGen[pipe]=nextGen;
+                uint64_t deadline=0;
+                clock_interval_to_deadline(2500,kMillisecondScale,&deadline);
+                thread_call_enter_delayed(rt.hdaNotifyCall,deadline);
+            }
         }
 #endif
     }
