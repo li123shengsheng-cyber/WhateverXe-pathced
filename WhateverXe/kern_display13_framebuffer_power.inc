@@ -42,6 +42,8 @@ uint32_t XE::wrapDisplay13SetPowerState(IOService *fb,uint32_t state) {
                     auto &c=display13FBPower;
                     __atomic_fetch_add(&wexDSIDCSDiag[12],1U,__ATOMIC_RELAXED);
                     __atomic_store_n(&wexDSIDCSDiag[15],state,__ATOMIC_RELAXED);
+                    const bool pagingClear=callbackXE->display13PagingLayoutKnown &&
+                        !(Display13FBMemory::field<uint8_t>(fb,0x199)&0x20);
                     if(state<2) {
                         if(__atomic_load_n(&wexDSIFlipDiag[1],__ATOMIC_RELAXED)<12U) {
                             // Never blank OLED during initial WindowServer bringup.
@@ -50,42 +52,138 @@ uint32_t XE::wrapDisplay13SetPowerState(IOService *fb,uint32_t state) {
                         if(state==1)__atomic_fetch_add(&wexDSIDCSDiag[16],1U,__ATOMIC_RELAXED);
                         else __atomic_fetch_add(&wexDSIDCSDiag[17],1U,__ATOMIC_RELAXED);
                         const bool wasBlanked=__atomic_exchange_n(&wexDSIDCSBlanked,1U,__ATOMIC_ACQ_REL)!=0U;
+                        const bool enteringSystemSleep=pagingClear;
+                        bool runColdQuiesce=false;
                         IOMemoryMap *sendMap=nullptr;
-                        if(!wasBlanked) {
-                            __atomic_fetch_add(&wexDSIDCSDiag[13],1U,__ATOMIC_RELAXED);
-                            if(c.lock) {
-                                IOLockLock(c.lock);
-                                if(c.engineEnabled && !c.bridge.state.suspended && c.map &&
-                                   c.map->getVirtualAddress() && c.map->getLength()==0x1000000) {
-                                    sendMap=c.map;
-                                    sendMap->retain();
-                                }
-                                IOLockUnlock(c.lock);
-                            }
-                        }
-                        // Release FB mutex before DCS LP wait/write so flips never stall on fb+0x4220.
-                        IORecursiveLockUnlock(scope.lock);scope.lock=nullptr;
-                        if(sendMap) {
-                            dsiSendDualLinkDCS51(reinterpret_cast<volatile uint8_t *>(sendMap->getVirtualAddress()),0x0000U,2000);
-                            sendMap->release();
-                        }
-                        callbackXE->publishDSIBacklight();
-                        return kIOReturnSuccess;
-                    } else {
-                        const bool wasBlanked=__atomic_exchange_n(&wexDSIDCSBlanked,0U,__ATOMIC_ACQ_REL)!=0U;
-                        *reinterpret_cast<uint32_t *>(reinterpret_cast<uint8_t *>(fb)+0x4284)=2;
-                        IOMemoryMap *sendMap=nullptr;
-                        if(wasBlanked && c.lock) {
+                        if((!wasBlanked || enteringSystemSleep) && c.lock) {
                             IOLockLock(c.lock);
                             if(c.engineEnabled && !c.bridge.state.suspended && c.map &&
                                c.map->getVirtualAddress() && c.map->getLength()==0x1000000) {
                                 sendMap=c.map;
                                 sendMap->retain();
+                                if(enteringSystemSleep) {
+                                    if(wexD13SleepWells && !wexDualSleep.dsiQuiesced && wexDualDSICaptureDynamicLocked(c)) {
+                                        runColdQuiesce=true;
+                                        wexDSISleepState.inSystemSleep=1U;
+                                        ++wexDSISleepState.sleepCount;
+                                    } else {
+                                        wexDSIPausePeriodicLocked(c);
+                                    }
+                                }
                             }
                             IOLockUnlock(c.lock);
                         }
-                        // Release FB mutex before DCS LP restore.
+                        if(!wasBlanked)__atomic_fetch_add(&wexDSIDCSDiag[13],1U,__ATOMIC_RELAXED);
+                        if(enteringSystemSleep)callbackXE->dsiSystemWakeNotify=true;
+                        // Release FB mutex before DCS LP wait/write or cold quiesce so flips never stall on fb+0x4220.
                         IORecursiveLockUnlock(scope.lock);scope.lock=nullptr;
+                        if(sendMap) {
+                            if(!wasBlanked) {
+                                dsiSendDualLinkDCS51(reinterpret_cast<volatile uint8_t *>(sendMap->getVirtualAddress()),0x0000U,2000);
+                            }
+                            if(runColdQuiesce) {
+                                if(wexDualDSIQuiesceForSleep(sendMap,callbackXE->dsiProfile)) {
+                                    *reinterpret_cast<uint32_t *>(reinterpret_cast<uint8_t *>(fb)+0x4284)=0;
+                                    wexDualDSITryReleaseWellsAfterFBOFF(fb);
+                                }
+                                wexDualDSIPublishDiag();
+                            }
+                            sendMap->release();
+                        }
+                        if(enteringSystemSleep && !runColdQuiesce) {
+                            // Let any in-flight 16.6 ms Command-Mode frame finish cleanly before PCI D3hot.
+                            IOSleep(20);
+                            wexDSIPublishSleepDiag();
+                        }
+                        callbackXE->publishDSIBacklight();
+                        return kIOReturnSuccess;
+                    } else {
+                        const bool wasBlanked=__atomic_exchange_n(&wexDSIDCSBlanked,0U,__ATOMIC_ACQ_REL)!=0U;
+                        const bool needDidWake=pagingClear || callbackXE->dsiSystemWakeNotify;
+                        const bool needColdRebuild=wexD13SleepWells && (wexDualSleep.dsiNeedRebuild!=0U || wexDualSleep.dsiQuiesced!=0U || wexDualSleep.wellsReleased!=0U);
+                        const bool hwPaused=(wexDSISleepState.inSystemSleep!=0U) || (wexDSISleepState.periodicPaused!=0U) || (wexDSISleepState.irqMasked!=0U);
+                        const bool systemWake=needDidWake || hwPaused || needColdRebuild;
+                        *reinterpret_cast<uint32_t *>(reinterpret_cast<uint8_t *>(fb)+0x4284)=2;
+                        IOMemoryMap *sendMap=nullptr;
+                        if((wasBlanked || systemWake) && c.lock) {
+                            IOLockLock(c.lock);
+                            if(c.engineEnabled && (!c.bridge.state.suspended || needColdRebuild) && c.map &&
+                               c.map->getVirtualAddress() && c.map->getLength()==0x1000000) {
+                                sendMap=c.map;
+                                sendMap->retain();
+                                if(needColdRebuild) {
+                                    if(wexDualSleep.wellsReleased)(void)wexDualDSIRestoreWellsLocked(c);
+                                    if(needDidWake && (wexDSISleepState.inSystemSleep || pagingClear)) {
+                                        if(!wexDualSleep.wakeEpochBumped) {
+                                            ++c.restoreEpoch;
+                                            wexDualSleep.wakeEpochBumped=1U;
+                                        }
+                                        ++wexDSISleepState.wakeCount;
+                                    }
+                                    wexDSISleepState.inSystemSleep=0U;
+                                } else if(systemWake) {
+                                    auto base=reinterpret_cast<volatile uint8_t *>(c.map->getVirtualAddress());
+                                    wexDSISnapSleepRegs(base,wexDSISleepState.postSnap);
+                                    // Restore GGTT scanout selection & Pipe A arb if cleared across D3hot/wake.
+                                    const uint32_t dpt=*reinterpret_cast<volatile uint32_t *>(base+0x42084);
+                                    if(dpt!=UINT32_MAX && !(dpt&(1U<<30))) {
+                                        *reinterpret_cast<volatile uint32_t *>(base+0x42084)=dpt|(1U<<30);
+                                        (void)*reinterpret_cast<volatile uint32_t *>(base+0x42084);
+                                    }
+                                    const uint32_t arb=*reinterpret_cast<volatile uint32_t *>(base+0x70028);
+                                    if(arb!=UINT32_MAX && !(arb&(1U<<13))) {
+                                        *reinterpret_cast<volatile uint32_t *>(base+0x70028)=arb|(1U<<13);
+                                        (void)*reinterpret_cast<volatile uint32_t *>(base+0x70028);
+                                    }
+                                    // Restore iDisp audio clock/pin buffer if lost across sleep.
+                                    const uint32_t audFreq=*reinterpret_cast<volatile uint32_t *>(base+0x65900);
+                                    if(!audFreq || audFreq==UINT32_MAX)(void)display13AudioRestoreFreqLocked(c.map);
+                                    {
+                                        Display13FBSSTIO audIO{c.map};
+                                        uint32_t pinBefore=0,pinAfter=0;bool pinEnabled=false;
+                                        (void)Display13Audio::ensureAudPinBuf(audIO,pinBefore,pinAfter,pinEnabled);
+                                    }
+                                    // Resume periodic Command-Mode TE frame updates & re-latch scanout surface.
+                                    if(wexDSISleepState.periodicPaused) {
+                                        const uint32_t curFrm=*reinterpret_cast<volatile uint32_t *>(base+0x6B034);
+                                        if(curFrm!=UINT32_MAX) {
+                                            *reinterpret_cast<volatile uint32_t *>(base+0x6B034)=curFrm|(1U<<29);
+                                            (void)*reinterpret_cast<volatile uint32_t *>(base+0x6B034);
+                                        }
+                                        wexDSISleepState.periodicPaused=0U;
+                                    }
+                                    const uint32_t surf=*reinterpret_cast<volatile uint32_t *>(base+0x7019C);
+                                    if(surf && surf!=UINT32_MAX) {
+                                        *reinterpret_cast<volatile uint32_t *>(base+0x7019C)=surf;
+                                        (void)*reinterpret_cast<volatile uint32_t *>(base+0x7019C);
+                                    }
+                                    if(wexDSISleepState.irqMasked)wexDSIUnmaskSleepIRQ();
+                                    if(needDidWake && (wexDSISleepState.inSystemSleep || pagingClear)) {
+                                        ++c.restoreEpoch;
+                                        ++wexDSISleepState.wakeCount;
+                                    }
+                                    wexDSISleepState.inSystemSleep=0U;
+                                }
+                            }
+                            IOLockUnlock(c.lock);
+                        }
+                        if(needDidWake) {
+                            callbackXE->dsiSystemWakeNotify=true;
+                            notifyWake=true;
+                        }
+                        // Release FB mutex before cold rebuild / DCS LP restore and DidWake/DidPowerOn notifications.
+                        IORecursiveLockUnlock(scope.lock);scope.lock=nullptr;
+                        if(needColdRebuild && sendMap) {
+                            (void)wexDualDSIRebuildOnWake(sendMap,callbackXE->dsiProfile);
+                            sendMap->release();
+                            callbackXE->publishDSIBacklight();
+                            return kIOReturnSuccess;
+                        }
+                        if(systemWake) {
+                            // Wait one frame for fresh DRAM pixels to refresh OLED GRAM before lighting up.
+                            IOSleep(20);
+                            wexDSIPublishSleepDiag();
+                        }
                         if(wasBlanked) {
                             __atomic_fetch_add(&wexDSIDCSDiag[14],1U,__ATOMIC_RELAXED);
                             const uint32_t saved=__atomic_load_n(&wexDSIDCSUserLevel12,__ATOMIC_ACQUIRE);
@@ -158,6 +256,11 @@ uint32_t XE::wrapDisplay13SetPowerState(IOService *fb,uint32_t state) {
             Display13FBMemory::field<uint32_t>(fb,0x4284)!=2;
         const auto status=FunctionCast(wrapDisplay13SetPowerState,callbackXE->orgDSIAttributes[2])(fb,state);
         nativePowerOn=enteringWake && status==kIOReturnSuccess;
+#ifdef KERNEL
+        if(state==0 && status==kIOReturnSuccess) {
+            wexDualDSITryReleaseWellsAfterFBOFF(fb);
+        }
+#endif
         return status;
     }();
     // Preserve the notification obligation across a failed TC handshake or

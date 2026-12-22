@@ -789,17 +789,83 @@ bool tglSemaphoreSerialize(void *,void *,OSSerialize *serializer) {
  const bool ok=data->serialize(serializer);data->release();return ok;
 }
 uint32_t wexDSISemPollBlocked[8] {1}; // schema, total, eng0..5
-bool tglDisableSemaphoreWaitPoll(void *ring,int) {
+struct WEXSemWaitEntry {
+ uint32_t seq, callerEng, callerIdx, targetIdx, targetStamp;
+};
+static mach_vm_address_t wexOrigEventTimeout {};
+static uint64_t wexSemStampBase {};
+static uint32_t wexSemReadyMask {}, wexSemTotalCalls {}, wexSemTimeoutCalls {};
+static WEXSemWaitEntry wexSemLastByEng[6] {};
+static WEXSemWaitEntry wexSemLastByIdx[64] {};
+static void wexSemReadSlot(uint64_t base,uint32_t slot,uint32_t &lo,uint32_t &hi);
+bool tglDisableSemaphoreWaitPoll(void *ring,int targetStampIdx) {
  __atomic_fetch_add(&wexDSISemPollBlocked[1],1U,__ATOMIC_RELAXED);
  if (ring) {
-  const unsigned engine=static_cast<const uint8_t *>(ring)[0x40];
+  const auto r=static_cast<const uint8_t *>(ring);
+  const unsigned engine=r[0x40];
   if (engine<6) __atomic_fetch_add(&wexDSISemPollBlocked[2+engine],1U,__ATOMIC_RELAXED);
+  uint32_t idx=UINT32_MAX;uint64_t base=0;
+  memcpy(&idx,r+0x38,4);memcpy(&base,r+0x30,8);
+  if ((base>>47)==0x1FFFF && !__atomic_load_n(&wexSemStampBase,__ATOMIC_RELAXED))
+   __atomic_store_n(&wexSemStampBase,base,__ATOMIC_RELEASE);
+  const uint32_t seq=__atomic_fetch_add(&wexSemTotalCalls,1U,__ATOMIC_RELAXED)+1U;
+  const WEXSemWaitEntry e {seq,engine,idx,static_cast<uint32_t>(targetStampIdx),0U};
+  if (engine<6) wexSemLastByEng[engine]=e;
+  if (idx<64) wexSemLastByIdx[idx]=e;
  }
  return false;
 }
 bool wexDSISemPollSerialize(void *,void *,OSSerialize *serializer) {
  uint32_t out[8] {1};
  for(unsigned i=1;i<8;++i) out[i]=__atomic_load_n(&wexDSISemPollBlocked[i],__ATOMIC_RELAXED);
+ auto data=OSData::withBytes(out,sizeof(out));if(!data)return false;
+ const bool ok=data->serialize(serializer);data->release();return ok;
+}
+// Diagnostic read-only blackbox for MI_SEMAPHORE_WAIT (0x0e009002) hangs.
+// Zero behavioral change; IOLog fires only on actual timeout/hang events.
+static void *wexWrapEventTimeout(void *eventMachine,int32_t stampIdx) {
+ void *ret=FunctionCast(wexWrapEventTimeout,wexOrigEventTimeout)(eventMachine,stampIdx);
+ const uint32_t n=__atomic_fetch_add(&wexSemTimeoutCalls,1U,__ATOMIC_RELAXED);
+#ifdef KERNEL
+ if (n<24) {
+  const uint64_t base=__atomic_load_n(&wexSemStampBase,__ATOMIC_ACQUIRE);
+  uint32_t hwSelf=0,hwSelfHi=0,dbgStamp=0,dbgTgt=0,dbgNow=0,recNow=0,tmp=0;
+  WEXSemWaitEntry rec {};
+  if (stampIdx>=0 && stampIdx<64) {
+   wexSemReadSlot(base,static_cast<uint32_t>(stampIdx),hwSelf,hwSelfHi);
+   wexSemReadSlot(base,static_cast<uint32_t>(stampIdx)+0x40U,dbgStamp,dbgTgt);
+   dbgTgt&=0xFFFFU;
+   if (dbgTgt<64) wexSemReadSlot(base,dbgTgt,dbgNow,tmp);
+   rec=wexSemLastByIdx[stampIdx];
+   if (rec.targetIdx<64) wexSemReadSlot(base,rec.targetIdx,recNow,tmp);
+  }
+  uint32_t hw1=0,hw24=0,hw32=0,hw60=0,hw61=0;
+  uint32_t d1s=0,d1t=0,d24s=0,d24t=0,d32s=0,d32t=0;
+  wexSemReadSlot(base,1,hw1,tmp);wexSemReadSlot(base,24,hw24,tmp);
+  wexSemReadSlot(base,32,hw32,tmp);wexSemReadSlot(base,60,hw60,tmp);wexSemReadSlot(base,61,hw61,tmp);
+  wexSemReadSlot(base,0x41,d1s,d1t);wexSemReadSlot(base,0x58,d24s,d24t);wexSemReadSlot(base,0x60,d32s,d32t);
+  const auto e0=wexSemLastByEng[0],e1=wexSemLastByEng[1],e2=wexSemLastByEng[2];
+  IOLog("WEX-TIMEOUT #%u idx=%d ret=%u hw=%x dbg=(->%u:%x now=%x) rec=(eng=%u ->%u:%x now=%x)\n",
+   n+1,stampIdx,ret!=nullptr ? 1U : 0U,hwSelf,dbgTgt,dbgStamp,dbgNow,rec.callerEng,rec.targetIdx,rec.targetStamp,recNow);
+  IOLog("WEX-TIMEOUT-SNAP hw[1=%x 24=%x 32=%x 60=%x 61=%x] dbg[1->%u:%x 24->%u:%x 32->%u:%x] rec[0:%u->%u:%x 1:%u->%u:%x 2:%u->%u:%x]\n",
+   hw1,hw24,hw32,hw60,hw61,d1t&0xFFFFU,d1s,d24t&0xFFFFU,d24s,d32t&0xFFFFU,d32s,
+   e0.callerIdx,e0.targetIdx,e0.targetStamp,e1.callerIdx,e1.targetIdx,e1.targetStamp,e2.callerIdx,e2.targetIdx,e2.targetStamp);
+ }
+#else
+ (void)n;
+#endif
+ return ret;
+}
+static bool wexSemBlackboxSerialize(void *,void *,OSSerialize *serializer) {
+ uint32_t out[34] {1};
+ out[1]=__atomic_load_n(&wexSemReadyMask,__ATOMIC_RELAXED) | (__atomic_load_n(&wexSemStampBase,__ATOMIC_ACQUIRE) ? 4U : 0U);
+ out[2]=__atomic_load_n(&wexSemTotalCalls,__ATOMIC_RELAXED);
+ out[3]=__atomic_load_n(&wexSemTimeoutCalls,__ATOMIC_RELAXED);
+ for (unsigned e=0;e<6;++e) {
+  const auto v=wexSemLastByEng[e];
+  out[4+e*5+0]=v.seq;out[4+e*5+1]=v.callerEng;out[4+e*5+2]=v.callerIdx;
+  out[4+e*5+3]=v.targetIdx;out[4+e*5+4]=v.targetStamp;
+ }
  auto data=OSData::withBytes(out,sizeof(out));if(!data)return false;
  const bool ok=data->serialize(serializer);data->release();return ok;
 }
@@ -813,6 +879,14 @@ struct TGLVMBoundary {
  uint64_t (*nofault)(uint64_t,uint64_t,uint64_t) {};
  bool enabled {};
 } tglVM;
+static void wexSemReadSlot(uint64_t base,uint32_t slot,uint32_t &lo,uint32_t &hi) {
+ lo=0;hi=0;
+ if (!tglVM.nofault || (base>>47)!=0x1FFFF || slot>=128) return;
+ uint32_t pair[2] {0,0};
+ if (tglVM.nofault(base+static_cast<uint64_t>(slot)*64ULL,reinterpret_cast<uint64_t>(pair),sizeof(pair))==sizeof(pair)) {
+  lo=pair[0];hi=pair[1];
+ }
+}
 bool tglVMRead(uint64_t address,uint64_t &value) {
  return (address>>47)==0x1FFFF && tglVM.nofault &&
   tglVM.nofault(address,reinterpret_cast<uint64_t>(&value),sizeof(value))==sizeof(value);
@@ -2670,6 +2744,7 @@ static uint32_t wexDSIDCSLastSent {UINT32_MAX};
 static uint32_t wexDSIDCSUserLevel12 {0x0800U};
 static uint64_t wexDSIDCSLastSendNs {0};
 static uint32_t wexDSIDCSBlanked {0};
+static bool wexD13SleepWells {false};
 static uint32_t wexDSIPW2PruneDone {0};
 static bool dsiSendDualLinkDCS51(volatile uint8_t *base, uint32_t level12, int maxWaitLoops = 1500) {
  if(!base || level12>0x0FFFU)return false;
@@ -4257,6 +4332,10 @@ Display13OutputWiring XE::display13BoardWiring(IOService *provider) {
         dsiStopTest=checkKernelArgument("-wex-dsi-stop-test");
         dsiPowerTest=checkKernelArgument("-wex-dsi-power-test");
         dsiPanelTest=checkKernelArgument("-wex-dsi-panel-test") || dsiHostTest;
+#ifdef KERNEL
+        wexD13SleepWells=checkKernelArgument("-wex-d13-sleep-wells");
+        IORegistryEntry::getRegistryRoot()->setProperty("WEXD13SleepWellsEnabled",wexD13SleepWells);
+#endif
         IORegistryEntry::getRegistryRoot()->setProperty("WEXDSIPanelOnly",dsiPanelOnly);
         if(!board.described())return {};
     }
@@ -11514,8 +11593,123 @@ void XE::wrapAlderLakeNEngineDisable(void *power) {
     stopDisplay13Engine(power,false);
 }
 
+#ifdef KERNEL
+struct WEXDSIRetainedSleepState {
+	uint32_t sleepCount {};
+	uint32_t wakeCount {};
+	uint32_t irqMasked {};
+	uint32_t periodicPaused {};
+	uint32_t inSystemSleep {};
+	uint32_t savedFrmCtl0 {};
+	uint32_t savedPlaneSurf {};
+	uint32_t savedMaster {};
+	uint32_t preSnap[24] {};
+	uint32_t postSnap[24] {};
+};
+static WEXDSIRetainedSleepState wexDSISleepState {};
+
+static void wexDSISnapSleepRegs(volatile uint8_t *base, uint32_t out[24]) {
+	static constexpr uint32_t regs[24] {
+		0x45400, 0x45404, 0x45454, 0x45504,
+		0x42084, 0x46000, 0x4438C, 0x45008,
+		0x44FE8, 0x70028, 0x70040, 0x70180,
+		0x7019C, 0x701AC, 0x70080, 0x78000,
+		0x78004, 0x7B008, 0x7B808, 0x6B034,
+		0x6B834, 0x44400, 0x44404, 0x4440C
+	};
+	for(unsigned i=0;i<24;++i) {
+		out[i]=*reinterpret_cast<volatile uint32_t *>(base+regs[i]);
+	}
+}
+
+static void wexDSIPublishSleepDiag() {
+	uint32_t data[56] {};
+	data[0]=1U; // schema version
+	data[1]=wexDSISleepState.sleepCount;
+	data[2]=wexDSISleepState.wakeCount;
+	data[3]=wexDSISleepState.irqMasked;
+	data[4]=wexDSISleepState.periodicPaused;
+	data[5]=wexDSISleepState.inSystemSleep;
+	data[6]=wexDSISleepState.savedFrmCtl0;
+	data[7]=wexDSISleepState.savedPlaneSurf;
+	for(unsigned i=0;i<24;++i) {
+		data[8+i]=wexDSISleepState.preSnap[i];
+		data[32+i]=wexDSISleepState.postSnap[i];
+	}
+	IORegistryEntry::getRegistryRoot()->setProperty("WEXDSISleepDiag",data,sizeof(data));
+}
+
+static void wexDSIPausePeriodicLocked(Display13FBPowerContext &c) {
+	if(wexDSISleepState.inSystemSleep)return;
+	if(c.engineEnabled && !c.bridge.state.suspended && c.map &&
+	   c.map->getVirtualAddress() && c.map->getLength()==0x1000000) {
+		auto base=reinterpret_cast<volatile uint8_t *>(c.map->getVirtualAddress());
+		wexDSISnapSleepRegs(base,wexDSISleepState.preSnap);
+		wexDSISleepState.savedPlaneSurf=*reinterpret_cast<volatile uint32_t *>(base+0x7019C);
+		const uint32_t frm0=*reinterpret_cast<volatile uint32_t *>(base+0x6B034);
+		wexDSISleepState.savedFrmCtl0=frm0;
+		if(frm0!=UINT32_MAX && (frm0&(1U<<29))) {
+			*reinterpret_cast<volatile uint32_t *>(base+0x6B034)=frm0&~(1U<<29);
+			(void)*reinterpret_cast<volatile uint32_t *>(base+0x6B034);
+			wexDSISleepState.periodicPaused=1U;
+		}
+		wexDSISleepState.inSystemSleep=1U;
+		++wexDSISleepState.sleepCount;
+	}
+}
+
+static void wexDSIMaskSleepIRQ() {
+	auto &irq=display13FBIRQ;
+	if(!irq.lock || !irq.base)return;
+	Display13FBIRQIO irqIO{irq.base};
+	const auto saved=IOSimpleLockLockDisableInterrupt(irq.lock);
+	if(!wexDSISleepState.irqMasked && irq.state.begun && !irq.state.faulted) {
+		const auto master=irqIO.read(Display13FBIRQ::Master);
+		if(master!=UINT32_MAX && (master&Display13FBIRQ::Enable)) {
+			wexDSISleepState.savedMaster=master;
+			irqIO.write(Display13FBIRQ::Master,0);
+			(void)irqIO.read(Display13FBIRQ::Master);
+			irq.state.enabled=false;
+			wexDSISleepState.irqMasked=1U;
+		}
+	}
+	IOSimpleLockUnlockEnableInterrupt(irq.lock,saved);
+}
+
+static void wexDSIUnmaskSleepIRQ() {
+	auto &irq=display13FBIRQ;
+	if(!irq.lock || !irq.base)return;
+	Display13FBIRQIO irqIO{irq.base};
+	const auto saved=IOSimpleLockLockDisableInterrupt(irq.lock);
+	if(wexDSISleepState.irqMasked && irq.state.begun && !irq.state.faulted) {
+		const auto gfx=irqIO.read(Display13FBIRQ::GfxMaster);
+		if(gfx!=UINT32_MAX && !(gfx&Display13FBIRQ::Enable))
+			irqIO.write(Display13FBIRQ::GfxMaster,Display13FBIRQ::Enable);
+		irqIO.write(Display13FBIRQ::Master,Display13FBIRQ::Enable);
+		const auto after=irqIO.read(Display13FBIRQ::Master);
+		if(after!=UINT32_MAX && (after&Display13FBIRQ::Enable)) {
+			irq.state.enabled=true;
+			wexDSISleepState.irqMasked=0U;
+		}
+	}
+	IOSimpleLockUnlockEnableInterrupt(irq.lock,saved);
+}
+#endif
+
+#include "kern_dsi_dual_sleep.inc"
+
 void XE::stopDisplay13Engine(void *power,bool systemSuspend) {
 	auto &c=display13FBPower;if(!c.lock || power!=c.power || !c.controller)return;
+#ifdef KERNEL
+	// Dual-link command-mode DSI retains its live firmware link across DCS 0-nit
+	// sleep/S0ix when dsiRuntimePower.sleeping is false. Do not invoke
+	// Display13DBUF::stop() here: seeing an active DSI pipe would set
+	// c.dbuf.faulted and c.bridge.state.faulted permanently until reboot.
+	if(callbackXE->adlnOutputWiring.dsi && callbackXE->dsiProfile.dualLink &&
+	   callbackXE->dsiProfile.commandMode && !callbackXE->dsiRuntimePower.sleeping) {
+		return;
+	}
+#endif
 	uint64_t record[12] {},hotplug[16] {},irqRelease[12] {};Display13Power::Result released;Display13Clock::Change clock;
 	IOWorkLoop *acquiredGate=nullptr;bool gateAttempted=false,gateReady=false;uint64_t gateEvidence[8] {};
 	Display13DBUF::Status status=Display13DBUF::Status::Unavailable;IOLockLock(c.lock);
@@ -11639,6 +11833,45 @@ void XE::wrapAlderLakeNPowerOverride(void *power,bool enable) {
 	// override(true) is only reached by the donor's simulator backend; our
 	// physical object has simulator=0. Do not force unrelated DDI/AUX domains.
 	if(!enable)stopDisplay13Engine(power,true);
+#ifdef KERNEL
+	if(!enable && callbackXE->adlnOutputWiring.dsi && callbackXE->dsiProfile.dualLink &&
+	   callbackXE->dsiProfile.commandMode && !callbackXE->dsiRuntimePower.sleeping) {
+		if(wexD13SleepWells) {
+			if(!wexDualSleep.dsiQuiesced) {
+				IOMemoryMap *qMap=nullptr;
+				IOLockLock(c.lock);
+				if(wexDualDSICaptureDynamicLocked(c) && c.map) {
+					qMap=c.map;
+					qMap->retain();
+					wexDSISleepState.inSystemSleep=1U;
+					++wexDSISleepState.sleepCount;
+				}
+				IOLockUnlock(c.lock);
+				if(qMap) {
+					(void)wexDualDSIQuiesceForSleep(qMap,callbackXE->dsiProfile);
+					qMap->release();
+				}
+			}
+			if(wexDualSleep.dsiQuiesced) {
+				IOLockLock(c.lock);
+				wexDualDSIReleaseWellsForSleep(c);
+				IOLockUnlock(c.lock);
+				return;
+			}
+		}
+		bool needWait=false;
+		IOLockLock(c.lock);
+		if(!wexDSISleepState.inSystemSleep) {
+			wexDSIPausePeriodicLocked(c);
+			needWait=wexDSISleepState.periodicPaused!=0U;
+		}
+		IOLockUnlock(c.lock);
+		if(needWait)IOSleep(20);
+		wexDSIMaskSleepIRQ();
+		wexDSIPublishSleepDiag();
+		return;
+	}
+#endif
 	uint64_t record[32] {},suspendIRQ[24] {};Display13Power::Result result;
 	IOWorkLoop *acquiredGate=nullptr;IOLockLock(c.lock);
 	if(callbackXE->display13FBLifecycleHooksReady && !enable && c.bridge.begun && !c.bridge.state.faulted &&
@@ -11768,9 +12001,20 @@ bool XE::restoreDisplay13ResourcesLocked(void *power,bool waking) {
     if(driver==UINT32_MAX)return false;
     // The donor also restores from its low-power exit with waking=false.
     // Hardware state, not that hint, determines whether shared state was lost.
+#ifdef KERNEL
+    if(wexD13SleepWells && wexDualSleep.wellsReleased) {
+        const bool ok=wexDualDSIRestoreWellsLocked(c);
+        wexDualDSIPublishDiag();
+        return ok;
+    }
+#endif
     const bool lost=!(driver&3) || c.bridge.state.suspended;
-    if(!lost && !c.restorePending && c.engineEnabled && !c.clockStopped)
+    if(!lost && !c.restorePending && c.engineEnabled && !c.clockStopped) {
+#ifdef KERNEL
+        if(wexDSISleepState.irqMasked)wexDSIUnmaskSleepIRQ();
+#endif
         return display13RetainedEngine(true);
+    }
     if(lost && !c.restorePending) {
         c.firmwareLink=nullptr;c.firmwarePlane={};
         ++c.restoreEpoch;c.restorePending=true;
@@ -13976,6 +14220,24 @@ bool XE::processTGLAccelerator(KernelPatcher &patcher, size_t index, mach_vm_add
             IORegistryEntry::getRegistryRoot()->setProperty("WEXDSISemPollDisabled",semPollDisabled);
             if(auto live=OSSerializer::forTarget(nullptr,wexDSISemPollSerialize)) {
              IORegistryEntry::getRegistryRoot()->setProperty("WEXDSISemPollBlocked",live);live->release();
+            }
+            // Diagnostic read-only semaphore blackbox (canUseSemaphoreWaitPoll recorder + eventTimeout).
+            {
+             const char *toSym="__ZN19IGAccelEventMachine12eventTimeoutEi";
+             const uint8_t toHead[] {0x55,0x48,0x89,0xe5,0x41,0x57,0x41,0x56,0x41,0x55,0x41,0x54,0x53,0x48,0x83,0xec,0x18};
+             uint32_t mask=semPollDisabled ? 1U : 0U;
+             if (size>0x16000 &&
+                 patcher.solveSymbol<mach_vm_address_t>(index,toSym,address,size)==address+0x15f22 &&
+                 !memcmp(reinterpret_cast<void *>(address+0x15f22),toHead,sizeof(toHead))) {
+              KernelPatcher::RouteRequest r[] {{toSym,wexWrapEventTimeout,wexOrigEventTimeout}};
+              if (patcher.routeMultiple(index,r,arrsize(r),address,size)) mask|=2U;
+              patcher.clearError();
+             }
+             __atomic_store_n(&wexSemReadyMask,mask,__ATOMIC_RELEASE);
+             IORegistryEntry::getRegistryRoot()->setProperty("WEXSemBlackboxReady",mask,32);
+             if (auto live=OSSerializer::forTarget(nullptr,wexSemBlackboxSerialize)) {
+              IORegistryEntry::getRegistryRoot()->setProperty("WEXSemBlackboxLive",live);live->release();
+             }
             }
 			// r120: failure-path capture only. Native dumpBatchBuffer is a stub;
 			// reuse the native pending resource cache and saved debug registers.
@@ -17796,8 +18058,27 @@ void XE::wrapTGLHangRingDump(void *ring,void *registers) {
      IOFree(work,sizeof(*work));
     }
    }
-   if (c->q[3]==sizeof(c->regs) && c->q[4]==sizeof(c->ring))
+   if (c->q[3]==sizeof(c->regs) && c->q[4]==sizeof(c->ring)) {
     tglCaptureHangAddress(slot,c->q[2],c->regs,c->ring);
+#ifdef KERNEL
+    uint64_t sBase=0;uint32_t sIdx=UINT32_MAX;
+    memcpy(&sBase,c->ring+0x30,8);memcpy(&sIdx,c->ring+0x38,4);
+    uint32_t dbgS=0,dbgT=0,dbgNow=0,recNow=0,tmp=0;
+    WEXSemWaitEntry rec {};
+    if (sIdx<64) {
+     wexSemReadSlot(sBase,sIdx+0x40U,dbgS,dbgT);dbgT&=0xFFFFU;
+     if (dbgT<64) wexSemReadSlot(sBase,dbgT,dbgNow,tmp);
+     rec=wexSemLastByIdx[sIdx];
+     if (rec.targetIdx<64) wexSemReadSlot(sBase,rec.targetIdx,recNow,tmp);
+    }
+    IOLog("WEX-HANG-SEM slot=%u regEng=%u ringEng=%u idx=%u dbg=(->%u:%x now=%x) rec=(->%u:%x now=%x) semBlk=(%u,%u,%u)\n",
+     slot,static_cast<unsigned>(c->regs[0x94]),static_cast<unsigned>(c->ring[0x40]),sIdx,
+     dbgT,dbgS,dbgNow,rec.targetIdx,rec.targetStamp,recNow,
+     __atomic_load_n(&wexDSISemPollBlocked[2],__ATOMIC_RELAXED),
+     __atomic_load_n(&wexDSISemPollBlocked[3],__ATOMIC_RELAXED),
+     __atomic_load_n(&wexDSISemPollBlocked[4],__ATOMIC_RELAXED));
+#endif
+   }
    IOFree(c,sizeof(*c));
   }
  }

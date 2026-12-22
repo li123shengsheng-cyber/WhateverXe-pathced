@@ -13,6 +13,9 @@ bool XE::dsiNativeUpdateAllowed(IOService *fb) {
     IOLockLock(c.lock);
     const bool ready=(!dsiPendingTarget(fb) || (dsiPublishedTarget(fb) && dsiPendingBacking.modeReady)) &&
         !callbackXE->dsiStopAttempted && !callbackXE->dsiRuntimePower.sleeping && callbackXE->dsiResourcesReady &&
+#ifdef KERNEL
+        !wexDualSleep.dsiQuiesced && !wexDualSleep.wellsReleased && !wexDualSleep.dsiNeedRebuild &&
+#endif
         !c.memoryFaulted && !c.clockFaulted && !c.bridge.state.faulted && !c.bridge.state.suspended &&
         !c.dbuf.faulted && !c.watermarkFaulted && c.pipe[0].memoryFramebuffer==fb && !c.pipe[0].destroyingPath &&
         c.transcoders.dsi0Pipe==0 && path && path->getMetaClass()->getClassSize()>=0x3730 &&
@@ -121,10 +124,12 @@ static void dsiPruneUnusedPowerWells() {
         }
         receipt[6]=pinBufAfter;
         receipt[7]=(attempt<<16) | (pinBufEnabled ? 1U : 0U);
+        (void)wexDualDSICaptureBootLocked(c);
     } else {
         receipt[7]=(attempt<<16);
     }
     IOLockUnlock(c.lock);
+    wexDualDSIPublishDiag();
     IORegistryEntry::getRegistryRoot()->setProperty("WEXDSIPowerWellPrune",receipt,sizeof(receipt));
     display13AudioArmNotifier();
     __atomic_store_n(&wexDSIPW2PruneDone,2U,__ATOMIC_RELEASE);
@@ -308,7 +313,7 @@ void XE::publishDSIBacklight() {
     IOLockUnlock(c.lock);
     IORegistryEntry::getRegistryRoot()->setProperty("WEXDSIBacklight",receipt,sizeof(receipt));
 #ifdef KERNEL
-    IORegistryEntry::getRegistryRoot()->setProperty("WEXDRRBuild","Stage2-v3-AB2r26-DSIRotation-20261219");
+    IORegistryEntry::getRegistryRoot()->setProperty("WEXDRRBuild","Stage2-v3-AB2r43-S0ixP1-20261222");
 #endif
 }
 
@@ -355,7 +360,8 @@ uint32_t XE::setDSIBrightness(IOService *fb,uintptr_t value) {
                 c.pipe[0].memoryFramebuffer==fb && !c.pipe[0].destroyingPath &&
                 Display13FBMemory::field<IOService *>(fb,0x1D0)==c.controller &&
                 c.controller==adlnTopologyController && adlnWriterMappingBound();
-            const bool dcsSleeping=dsiRuntimePower.sleeping || (__atomic_load_n(&wexDSIDCSBlanked,__ATOMIC_ACQUIRE)!=0U);
+            const bool dcsSleeping=dsiRuntimePower.sleeping || (__atomic_load_n(&wexDSIDCSBlanked,__ATOMIC_ACQUIRE)!=0U) ||
+                (__atomic_load_n(&wexDualSleep.pendingUnblank,__ATOMIC_ACQUIRE)!=0U);
             const bool accepted=owned && !dsiStopAttempted && dsiBacklight.request(value);
             if(accepted) {
                 dsiBacklight.applied=level12;
