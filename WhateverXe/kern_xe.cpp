@@ -5795,10 +5795,40 @@ static void display13AudioScheduleHDANotifyForFB(IOService *fb,uint32_t delayMs)
 }
 #endif
 
+static void display13AudioFixCodecInfoForFB(IOService *fb) {
+    if(!fb)return;
+    const uint32_t fbIndex=Display13FBMemory::field<uint32_t>(fb,0x1DC);
+    if(fbIndex<1 || fbIndex>=4)return;
+    auto &c=display13FBPower;
+    if(!c.lock)return;
+    uint32_t wantCodecInfo=0;
+    IOLockLock(c.lock);
+    const auto &rt=display13AudioRuntime;
+    for(unsigned p=1;p<3;++p) {
+        if(!rt.pipe[p].active || !rt.pipe[p].codecInfo)continue;
+        if(rt.pipe[p].fb==fb || rt.pipe[p].fbIndex==fbIndex) {
+            wantCodecInfo=rt.pipe[p].codecInfo;
+            break;
+        }
+    }
+    IOLockUnlock(c.lock);
+    if(!wantCodecInfo)return;
+    // AppleIntelTGLGraphicsFramebuffer partial modesets (clamshell lid close/open,
+    // mirror/scaler updates, post-wake reconfig) overwrite "audio-codec-info" with
+    // Tiger Lake's hardcoded Pin 0x06 (<02 01 06 00>), causing AppleHDAHDMI_DPDriver
+    // to poll unplugged Pin 0x06 and tear down AppleHDAEngineOutputDP. Restore the
+    // real ADL-P DDI->Pin NID (0x0a/0x0b) before AppleHDAController reads it.
+    auto *curNum=OSDynamicCast(OSNumber,fb->getProperty("audio-codec-info"));
+    if(!curNum || curNum->unsigned32BitValue()!=wantCodecInfo) {
+        fb->setProperty("audio-codec-info",wantCodecInfo,32);
+    }
+}
+
 static void display13AudioEnsureValidForFB(IOService *fb) {
     if(!fb)return;
     const uint32_t fbIndex=Display13FBMemory::field<uint32_t>(fb,0x1DC);
     if(fbIndex<1 || fbIndex>=4)return;
+    display13AudioFixCodecInfoForFB(fb);
     display13AudioEnsureValidAll(fbIndex);
 }
 

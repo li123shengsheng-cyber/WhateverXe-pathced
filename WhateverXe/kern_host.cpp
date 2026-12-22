@@ -230,9 +230,16 @@ void XeHost::processKext(KernelPatcher &patcher,size_t index,mach_vm_address_t a
    const bool paging=eventLength && HostPowerContract::paging(reinterpret_cast<const uint8_t *>(event),eventLength,hostInstructionSize);
    xe.setHostFramebufferEvent(paging?event:0);
 #ifdef KERNEL
-   const auto deliver=patcher.solveSymbol<mach_vm_address_t>(index,"__ZN13IOFramebuffer30deliverFramebufferNotificationEiPv",address,size);
-   patcher.clearError();
-   xe.setHostFramebufferNotify(deliver>=address && deliver<address+size ? deliver : 0);
+   const char *deliverSym="__ZN13IOFramebuffer30deliverFramebufferNotificationEiPv";
+   KernelPatcher::RouteRequest deliverRoute(deliverSym,wrapDeliverFramebufferNotification,orgDeliverFramebufferNotification);
+   if(patcher.routeMultiple(index,&deliverRoute,1,address,size) && orgDeliverFramebufferNotification) {
+    xe.setHostFramebufferNotify(orgDeliverFramebufferNotification);
+   } else {
+    patcher.clearError();
+    const auto deliver=patcher.solveSymbol<mach_vm_address_t>(index,deliverSym,address,size);
+    patcher.clearError();
+    xe.setHostFramebufferNotify(deliver>=address && deliver<address+size ? deliver : 0);
+   }
 #endif
    IORegistryEntry::getRegistryRoot()->setProperty("WEXHostPagingContractReady",paging);
    IORegistryEntry::getRegistryRoot()->setProperty("WEXDSIWakeRecoveryReady",ready);
@@ -330,6 +337,14 @@ IOReturn XeHost::wrapWSAAAttribute(IOFramebuffer *fb,uint32_t attr,uint32_t valu
     callbackHost->xe.failedDSIWakeFor(fb))return kIOReturnNotReady;
  return FunctionCast(wrapWSAAAttribute,callbackHost->orgWSAAAttribute)(fb,attr,value);
 }
+
+#ifdef KERNEL
+IOReturn XeHost::wrapDeliverFramebufferNotification(IOFramebuffer *fb,int event,void *info) {
+ auto h=callbackHost;
+ if(fb && h)h->xe.fixDisplay13AudioCodecInfoBeforeNotify(fb,event);
+ return FunctionCast(wrapDeliverFramebufferNotification,h->orgDeliverFramebufferNotification)(fb,event,info);
+}
+#endif
 
 bool XeHost::wrapPanelSetDisplay(IOService *panel,IOService *display) {
  // Add only the missing UID-19 profile for an actual internal 16-bit PWM

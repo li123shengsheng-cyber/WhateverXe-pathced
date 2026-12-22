@@ -86,6 +86,7 @@ public:
     void setHostWakeRecoveryReady(bool ready) { hostWakeRecoveryReady=ready; }
     void setHostFramebufferEvent(mach_vm_address_t event) { hostFramebufferEvent=event; }
     void setHostFramebufferNotify(mach_vm_address_t fn) { hostFramebufferNotify=fn; }
+    void fixDisplay13AudioCodecInfoBeforeNotify(IOService *fb,int event);
 
 private:
     bool adlpLoadOnly {};

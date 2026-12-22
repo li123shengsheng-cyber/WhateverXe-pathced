@@ -30,6 +30,8 @@ private:
  static uint32_t pendingSleepDisplays(void *);
  mach_vm_address_t orgWSAAAttribute {};
  static IOReturn wrapWSAAAttribute(IOFramebuffer *,uint32_t,uint32_t);
+ mach_vm_address_t orgDeliverFramebufferNotification {};
+ static IOReturn wrapDeliverFramebufferNotification(IOFramebuffer *,int,void *);
  bool backlightEnabled {};
  IOPCIDevice *backlightGPU {};
  mach_vm_address_t orgPanelSetDisplay {};

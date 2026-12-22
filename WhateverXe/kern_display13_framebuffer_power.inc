@@ -310,6 +310,16 @@ bool XE::ownedDisplay13Framebuffer(IOService *fb) const {
         Display13FBMemory::field<IOService *>(adlnTopologyController,0xD60+8*Display13FBMemory::field<uint32_t>(fb,0x1DC))==fb;
 }
 
+void XE::fixDisplay13AudioCodecInfoBeforeNotify(IOService *fb,int event) {
+    if(!fb || !ownedDisplay13Framebuffer(fb))return;
+    const uint32_t fbIndex=Display13FBMemory::field<uint32_t>(fb,0x1DC);
+    if(fbIndex<1 || fbIndex>=4)return;
+    display13AudioFixCodecInfoForFB(fb);
+    if(event==2 || event==8 || event==10 || event==40) {
+        display13AudioEnsureValidAll(fbIndex);
+    }
+}
+
 bool XE::finishDisplay13SystemWake(IOService *caller,bool nativePowerOn) {
     if(!display13FramebufferEvent || !caller)return false;
     auto controller=Display13FBMemory::field<IOService *>(caller,0x1D0);
