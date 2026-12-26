@@ -314,7 +314,7 @@ void XE::publishDSIBacklight() {
     IOLockUnlock(c.lock);
     IORegistryEntry::getRegistryRoot()->setProperty("WEXDSIBacklight",receipt,sizeof(receipt));
 #ifdef KERNEL
-    IORegistryEntry::getRegistryRoot()->setProperty("WEXDRRBuild","Stage2-v3-AB2r46-S0ixP1-20261222");
+    IORegistryEntry::getRegistryRoot()->setProperty("WEXDRRBuild","Stage2-v3-AB2r47-S0ixP1-20261226");
 #endif
 }
 

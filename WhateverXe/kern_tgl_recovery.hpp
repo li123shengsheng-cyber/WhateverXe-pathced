@@ -12,6 +12,11 @@ template<typename T> inline T &field(void *p, unsigned offset) {
 using SubmitStamp=void (*)(void *);
 using WaitStamp=bool (*)(void *,uint32_t *,uint32_t,uint32_t);
 struct StampOps { SubmitStamp submit; WaitStamp wait; };
+struct PeerOps {
+	void *ctx {};
+	void (*before)(void *ctx, uint8_t engine, void *owner) {};
+	void (*after)(void *ctx, uint8_t engine, void *owner, void *scheduler, bool resetOK) {};
+};
 enum class StampStatus : uint8_t { NotRun, Complete, TimedOut };
 
 struct Result {
@@ -28,13 +33,15 @@ struct Result {
 // the donor's bounded completion sequence: resume, increment the affected event
 // stamp, submit and wait once. A timeout accounts a failure and returns; never
 // retry under IOAccel's recovery locks.
-inline Result resetAndResume(void *channel,const StampOps &stamp) {
+inline Result resetAndResume(void *channel,const StampOps &stamp,const PeerOps &peer={}) {
 	void *ring=field<void *>(channel,0x130);
 	void *context=field<void *>(ring,0x20);
 	void *affected=field<void *>(context,0xB8); // ICL uses B0, NOT compatible.
 	Result result {reinterpret_cast<uintptr_t>(ring),reinterpret_cast<uintptr_t>(context),
 		reinterpret_cast<uintptr_t>(affected),affected ? field<uint32_t>(affected,0x20) : 0,
 		affected ? field<uint32_t>(affected,0x17C) : 0,0,false,0,StampStatus::NotRun,0,0};
+	const uint8_t preEngine=field<uint8_t>(ring,0x40);
+	if (peer.before) peer.before(peer.ctx,preEngine,field<void *>(channel,0x18));
 	using Reset=bool (*)(void *,void *);
 	result.resetOK=field<Reset>(field<void *>(ring,0),0x168)(ring,context);
 	result.engine=field<uint8_t>(ring,0x40); // 0=RCS, 1=CCS, 2=BCS, 3=VCS0, 4=VCS2, 5=VECS0.
@@ -45,6 +52,7 @@ inline Result resetAndResume(void *channel,const StampOps &stamp) {
 	// Reload after reset, as the native ICL caller does.
 	void *owner=field<void *>(channel,0x18);
 	void *scheduler=field<void *>(owner,0x1250); // ICL uses1280.
+	if (peer.after) peer.after(peer.ctx,result.engine,owner,scheduler,result.resetOK);
 	using Resume=void (*)(void *);
 	field<Resume>(field<void *>(scheduler,0),0x180)(scheduler);
 	if (result.resetOK && result.engine!=0 && result.engine<6 && affected) {

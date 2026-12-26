@@ -49,6 +49,7 @@
 #include "kern_display13_fb_memory.hpp"
 #include "kern_display13_handoff.hpp"
 #include "kern_tgl_edp_handoff.hpp"
+#include "kern_tgl_render_peer_reset.hpp"
 
 namespace {
 enum TGLBootPhase : unsigned { Unseen, Available, Checking, Retained, Finished };
@@ -373,6 +374,15 @@ namespace {
 uint32_t tglRecoveryCalls {}, tglRecoveryReturns {};
 uint64_t tglRecoveryRecords[16][16] {};
 TGLRecovery::StampOps tglRecoveryStamp {};
+#ifdef KERNEL
+const TGLRenderPeerReset::RegTable *tglRenderResetTables[2] {}; // 0=RCS, 1=CCS
+using TGLDefaultResetValueFn = uint32_t (*)(void *, uint32_t);
+TGLDefaultResetValueFn tglDefaultResetValueFn {};
+uint64_t tglRenderPeerResetStats[10] {1}; // schema, attempts, rcsTrig, ccsTrig, restored, csbReset, lastPeer, lastSaved, lastHalted, lastResetOK
+void tglRenderPeerBeforeReset(void *ctx, uint8_t engine, void *owner);
+void tglRenderPeerAfterReset(void *ctx, uint8_t engine, void *owner, void *scheduler, bool resetOK);
+bool tglRenderPeerResetSerialize(void *, void *, OSSerialize *serializer);
+#endif
 bool tglRecoverySerialize(void *,void *,OSSerialize *serializer) {
 	uint64_t data[2+16*16] {};
 	data[0]=__atomic_load_n(&tglRecoveryCalls,__ATOMIC_ACQUIRE);
@@ -389,7 +399,13 @@ bool tglRecoverySerialize(void *,void *,OSSerialize *serializer) {
 void XE::wrapTGLRecovery(void *channel) {
 	const auto n=__atomic_fetch_add(&tglRecoveryCalls,1,__ATOMIC_RELAXED);
 	uint64_t before {};clock_get_uptime(&before);
+#ifdef KERNEL
+	TGLRenderPeerReset::State peerState {};
+	const TGLRecovery::PeerOps peerOps {&peerState, tglRenderPeerBeforeReset, tglRenderPeerAfterReset};
+	const auto result=TGLRecovery::resetAndResume(channel,tglRecoveryStamp,peerOps);
+#else
 	const auto result=TGLRecovery::resetAndResume(channel,tglRecoveryStamp);
+#endif
 	uint64_t after {};clock_get_uptime(&after);
 	if (n<arrsize(tglRecoveryRecords)) {
 		auto q=tglRecoveryRecords[n];q[0]=123;q[1]=n+1;q[2]=before;q[3]=after;
@@ -14412,6 +14428,26 @@ bool XE::processTGLAccelerator(KernelPatcher &patcher, size_t index, mach_vm_add
 					KernelPatcher::RouteRequest hook[] {{recovery,wrapTGLRecovery,orgTGLRecovery}};
 					recoveryOK=patcher.routeMultiple(index,hook,arrsize(hook),address,size);
 				}
+#ifdef KERNEL
+				{
+					const auto rcsTbl=patcher.solveSymbol<mach_vm_address_t>(index,"_rcsResetRegisters",address,size);
+					patcher.clearError();
+					const auto ccsTbl=patcher.solveSymbol<mach_vm_address_t>(index,"_ccsResetRegisters",address,size);
+					patcher.clearError();
+					const auto defFn=patcher.solveSymbol<mach_vm_address_t>(index,"__ZN16IntelAccelerator20getDefaultResetValueEj",address,size);
+					patcher.clearError();
+					const bool peerReady=recoveryOK && rcsTbl && ccsTbl && defFn;
+					if (peerReady) {
+						tglRenderResetTables[0]=reinterpret_cast<const TGLRenderPeerReset::RegTable *>(rcsTbl);
+						tglRenderResetTables[1]=reinterpret_cast<const TGLRenderPeerReset::RegTable *>(ccsTbl);
+						tglDefaultResetValueFn=reinterpret_cast<TGLDefaultResetValueFn>(defFn);
+					}
+					IORegistryEntry::getRegistryRoot()->setProperty("TGLRenderPeerResetReady",peerReady);
+					if (peerReady) if (auto live=OSSerializer::forTarget(nullptr,tglRenderPeerResetSerialize)) {
+						IORegistryEntry::getRegistryRoot()->setProperty("TGLRenderPeerResetLive",live);live->release();
+					}
+				}
+#endif
 				if (recoveryOK) if (auto live=OSSerializer::forTarget(nullptr,tglRecoverySerialize)) {
 					IORegistryEntry::getRegistryRoot()->setProperty("TGLRecoveryLive",live);live->release();
 				}
@@ -17502,6 +17538,80 @@ bool tglCSBSerialize(void *,void *,OSSerialize *serializer) {
  auto data=OSData::withBytes(values,sizeof(values));if (!data) return false;
  const bool ok=data->serialize(serializer);data->release();return ok;
 }
+#ifdef KERNEL
+struct TGLRenderPeerKernelIO {
+ void *owner {};
+ void *scheduler {};
+ volatile uint8_t *bar {};
+ uint64_t barLen {};
+ uint64_t barSize() const { return barLen; }
+ void wake(bool enable) const {
+  if (tglCSBForceWake[0] && owner) tglCSBForceWake[0](owner, enable, 7);
+ }
+ uint32_t read(uint32_t reg) const {
+  return *reinterpret_cast<const volatile uint32_t *>(bar + reg);
+ }
+ void write(uint32_t reg, uint32_t val) const {
+  *reinterpret_cast<volatile uint32_t *>(bar + reg) = val;
+ }
+ void delayUs(unsigned us) const { IODelay(us); }
+ uint32_t defaultResetValue(uint32_t reg) const {
+  return (tglDefaultResetValueFn && owner) ? tglDefaultResetValueFn(owner, reg) : 0U;
+ }
+ bool resetPeerStreamer(uint8_t peer) const {
+  if (peer > 1 || !scheduler) return false;
+  void *peerStreamer = tglCSBEngines[peer].streamer;
+  if (!peerStreamer || TGLRecovery::field<void *>(peerStreamer, 0x10) != owner) return false;
+  if (TGLRecovery::field<void *>(scheduler, 0xca0 + 8U * peer) != peerStreamer) return false;
+  using ProcessGPUReset = void (*)(void *, uint32_t, void *);
+  TGLRecovery::field<ProcessGPUReset>(TGLRecovery::field<void *>(scheduler, 0), 0x190)(scheduler, peer, nullptr);
+  return true;
+ }
+};
+
+void tglRenderPeerBeforeReset(void *ctx, uint8_t engine, void *owner) {
+ auto *state = static_cast<TGLRenderPeerReset::State *>(ctx);
+ const uint8_t peer = TGLRenderPeerReset::peerEngineFor(engine);
+ if (!state || peer > 1 || !owner || !tglCSBForceWake[0] || !tglRenderResetTables[peer]) return;
+ void *peerStreamer = tglCSBEngines[peer].streamer;
+ if (!peerStreamer || TGLRecovery::field<void *>(peerStreamer, 0x10) != owner) return;
+ auto *bar = TGLRecovery::field<volatile uint8_t *>(owner, 0x1240);
+ if (!bar || tglHost.barSize < 0x1000000ULL) return;
+ TGLRenderPeerKernelIO io {owner, nullptr, bar, tglHost.barSize};
+ TGLRenderPeerReset::beforeReset(*state, engine, tglRenderResetTables[peer], io);
+ if (state->active) {
+  __atomic_fetch_add(&tglRenderPeerResetStats[1], 1ULL, __ATOMIC_RELAXED);
+  __atomic_fetch_add(&tglRenderPeerResetStats[engine == 0 ? 2 : 3], 1ULL, __ATOMIC_RELAXED);
+ }
+}
+
+void tglRenderPeerAfterReset(void *ctx, uint8_t engine, void *owner, void *scheduler, bool resetOK) {
+ (void)engine;
+ auto *state = static_cast<TGLRenderPeerReset::State *>(ctx);
+ if (!state || !state->active || !owner || !tglCSBForceWake[0]) return;
+ auto *bar = TGLRecovery::field<volatile uint8_t *>(owner, 0x1240);
+ if (!bar || tglHost.barSize < 0x1000000ULL) return;
+ TGLRenderPeerKernelIO io {owner, scheduler, bar, tglHost.barSize};
+ TGLRenderPeerReset::afterReset(*state, resetOK, tglCSB12Enabled, io);
+ if (state->restored) __atomic_fetch_add(&tglRenderPeerResetStats[4], 1ULL, __ATOMIC_RELAXED);
+ if (state->csbReset) __atomic_fetch_add(&tglRenderPeerResetStats[5], 1ULL, __ATOMIC_RELAXED);
+ __atomic_store_n(&tglRenderPeerResetStats[6], state->peerEngine, __ATOMIC_RELAXED);
+ __atomic_store_n(&tglRenderPeerResetStats[7], state->savedCount, __ATOMIC_RELAXED);
+ __atomic_store_n(&tglRenderPeerResetStats[8], state->halted ? 1ULL : 0ULL, __ATOMIC_RELAXED);
+ __atomic_store_n(&tglRenderPeerResetStats[9], resetOK ? 1ULL : 0ULL, __ATOMIC_RELAXED);
+}
+
+bool tglRenderPeerResetSerialize(void *, void *, OSSerialize *serializer) {
+ uint64_t out[10] {1};
+ for (unsigned i = 1; i < 10; ++i)
+  out[i] = __atomic_load_n(&tglRenderPeerResetStats[i], __ATOMIC_RELAXED);
+ auto data = OSData::withBytes(out, sizeof(out));
+ if (!data) return false;
+ const bool ok = data->serialize(serializer);
+ data->release();
+ return ok;
+}
+#endif
 }
 
 bool XE::installTGLCSB12(KernelPatcher &patcher,size_t index,mach_vm_address_t address,size_t size) {
