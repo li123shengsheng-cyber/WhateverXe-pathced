@@ -4279,6 +4279,7 @@ void XE::adlnBootstrap(IOPCIDevice *pci) {
     struct BootstrapScratch {
         AlderLakeN::DisplayReadout display;
         Display13Boot::NormalizeScratch normalize;
+        uint32_t bootTC[1+4*8];
     };
     auto snapshot=static_cast<BootstrapScratch *>(IOMalloc(sizeof(BootstrapScratch)));
     if(!snapshot) {
@@ -4357,7 +4358,9 @@ void XE::adlnBootstrap(IOPCIDevice *pci) {
     }
     // Bounded pre-native evidence for selected fixed TC ports, including ports
     // which firmware owns without routing a transcoder to them.
-    uint32_t bootTC[1+4*8] {1},bootPower=0;
+    auto *bootTC=snapshot->bootTC;
+    memset(bootTC,0,sizeof(snapshot->bootTC));bootTC[0]=1;
+    uint32_t bootPower=0;
     if(barReady && AlderLakeN::value(result,0x45404,bootPower) && (bootPower&5)==5) {
         for(unsigned d=3;d<7;++d)if(board.selected()&(1U<<d)) {
             Display13TC::Port p;Display13TC::Port::resolve(d,p);const auto i=1+8*(d-3);
@@ -4366,7 +4369,7 @@ void XE::adlnBootstrap(IOPCIDevice *pci) {
             bootTC[i+5]=io.read(Display13TC::Clock::Gate);
             bootTC[i+6]=io.read(0x45454);bootTC[i+7]=io.read(0x45444);
         }
-        pci->setProperty("WEXDisplay13TCBootPorts",bootTC,sizeof(bootTC));
+        pci->setProperty("WEXDisplay13TCBootPorts",bootTC,sizeof(snapshot->bootTC));
     }
 
     bool mirrorPrepared=false,mirrorFailed=false;
