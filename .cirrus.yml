@@ -1,0 +1,28 @@
+task:
+  name: Test and build
+  timeout_in: 60m
+  macos_instance:
+    image: ghcr.io/cirruslabs/macos-sequoia-xcode:16.2
+  rosetta_script:
+    - softwareupdate --install-rosetta --agree-to-license || true
+  clone_sdk_script:
+    - git clone https://github.com/acidanthera/MacKernelSDK.git MacKernelSDK
+    - cd MacKernelSDK && git checkout 05094e5e88cec7caedbfb35e8449ed0db94bf95b
+  clone_lilu_script:
+    - git clone --depth 1 --branch 1.7.2 https://github.com/acidanthera/Lilu.git build/dependencies/Lilu
+  prepare_lilu_script:
+    - mkdir -p Lilu.kext/Contents/Resources
+    - ln -s "$CIRRUS_WORKING_DIR/build/dependencies/Lilu/Lilu/Headers" Lilu.kext/Contents/Resources/Headers
+    - ln -s "$CIRRUS_WORKING_DIR/build/dependencies/Lilu/Lilu/Library" Lilu.kext/Contents/Resources/Library
+  test_script:
+    - python3 tools/test.py
+  build_debug_script:
+    - python3 tools/build.py --output build/DEBUG
+  build_release_script:
+    - python3 tools/build.py --release --output build/RELEASE
+  package_script:
+    - python3 tools/package.py --build build/DEBUG --configuration DEBUG --tag ""
+    - python3 tools/package.py --build build/RELEASE --configuration RELEASE --tag ""
+    - cd build/dist && shasum -a 256 *.zip > SHA256SUMS
+  dist_artifacts:
+    path: "build/dist/*"
